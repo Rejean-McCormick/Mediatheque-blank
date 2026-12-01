@@ -1,114 +1,83 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-
-REM GitSink - deux modes : manuel (invite + attente) / Runner (sans interaction).
-REM ATTENTION : synchronise TOUS les changements de ce depot.
-REM Ne pas substituer aux versions qui ont des protections specifiques.
-
-set "GITSINK_MANUAL=0"
-set "GITSINK_PUSHD=0"
-set "GITSINK_RC=0"
-set "GITSINK_MESSAGE_FILE="
-set "commit_message=Automated-update"
-
-REM Avec un argument (Runner V8.2), aucune invite ni attente.
-if "%~1"=="" (
-    set "GITSINK_MANUAL=1"
-) else (
-    set "commit_message=%~1"
-)
-
+REM GitSink 2.0 - manual or Runner mode. Stages ALL changes in this repository.
+REM Runner protocol: GITSINK_RUNNER=1 and GITSINK_COMMIT_MESSAGE in environment.
+set "GS_MANUAL=1"
+if "%GITSINK_RUNNER%"=="1" set "GS_MANUAL=0"
+set "GS_RESULT=0"
+set "GS_PUSHED="
+if "%GS_MANUAL%"=="0" goto message_ready
+set "GITSINK_COMMIT_MESSAGE="
+echo.
+echo GitSink - lancement manuel
+set /p "GITSINK_COMMIT_MESSAGE=Message de commit [.] : "
+:message_ready
+if not defined GITSINK_COMMIT_MESSAGE set "GITSINK_COMMIT_MESSAGE=."
 pushd "%~dp0" >nul 2>&1
 if errorlevel 1 (
-    >&2 echo ERROR [GitSink]: Cannot enter the script directory.
-    set "GITSINK_RC=10"
-    goto :finish
+    >&2 echo ERROR [GitSink]: dossier inaccessible.
+    set "GS_RESULT=10"
+    goto finish
 )
-set "GITSINK_PUSHD=1"
-
-REM Le marqueur .git peut etre un dossier ou un fichier (worktree Git).
+set "GS_PUSHED=1"
 if not exist ".git" (
-    >&2 echo ERROR [GitSink]: No .git marker next to GitSink.bat.
-    set "GITSINK_RC=11"
-    goto :finish
+    >&2 echo ERROR [GitSink]: marqueur .git absent.
+    set "GS_RESULT=11"
+    goto finish
 )
-
 where git >nul 2>&1
 if errorlevel 1 (
-    >&2 echo ERROR [GitSink]: git.exe not found in PATH.
-    set "GITSINK_RC=12"
-    goto :finish
+    >&2 echo ERROR [GitSink]: git.exe introuvable.
+    set "GS_RESULT=12"
+    goto finish
 )
-
-echo [GitSink] Repository: %CD%
-
-if "%GITSINK_MANUAL%"=="1" (
-    REM Lire le message sans "set /p", afin de rester compatible avec le controle V8.2.
-    REM Le fichier temporaire preserve les caracteres speciaux du message.
-    set "GITSINK_MESSAGE_FILE=%TEMP%\GitSink_message_%RANDOM%_%RANDOM%.txt"
-    call :read_message
-    if errorlevel 1 (
-        >&2 echo ERROR [GitSink]: Unable to read commit message.
-        set "GITSINK_RC=13"
-        goto :finish
-    )
-) else (
-    echo [GitSink] Commit message supplied by Runner.
+where powershell.exe >nul 2>&1
+if errorlevel 1 (
+    >&2 echo ERROR [GitSink]: Windows PowerShell introuvable.
+    set "GS_RESULT=13"
+    goto finish
 )
-
 echo [GitSink] git add --all
 git -c core.longpaths=true add --all
 if errorlevel 1 (
-    >&2 echo ERROR [GitSink]: git add failed. No commit or push attempted.
-    set "GITSINK_RC=20"
-    goto :finish
+    >&2 echo ERROR [GitSink]: git add a echoue.
+    set "GS_RESULT=20"
+    goto finish
 )
-
-REM git diff --quiet: 0=pas de modifications, 1=modifications, 2+=erreur.
 git diff --cached --quiet
 if errorlevel 2 (
-    >&2 echo ERROR [GitSink]: Could not inspect staged changes. No push attempted.
-    set "GITSINK_RC=21"
-    goto :finish
+    >&2 echo ERROR [GitSink]: inspection de l'index impossible.
+    set "GS_RESULT=21"
+    goto finish
 )
+if not errorlevel 1 goto push_changes
+echo [GitSink] git commit
+REM Le message n'est jamais interpole dans une commande CMD ou PowerShell.
+REM Un fichier UTF-8 temporaire preserve les accents, guillemets et metacaracteres.
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $f=[IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllText($f,$env:GITSINK_COMMIT_MESSAGE,[System.Text.UTF8Encoding]::new($false)); & git commit -F $f; $rc=$LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); $rc=1 } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }; exit $rc"
 if errorlevel 1 (
-    echo [GitSink] git commit
-    if "%GITSINK_MANUAL%"=="1" (
-        git commit -F "%GITSINK_MESSAGE_FILE%"
-    ) else (
-        git commit -m "%commit_message%"
-    )
-    if errorlevel 1 (
-        >&2 echo ERROR [GitSink]: git commit failed. No push attempted.
-        set "GITSINK_RC=22"
-        goto :finish
-    )
-) else (
-    echo [GitSink] No staged changes to commit.
+    >&2 echo ERROR [GitSink]: git commit a echoue. Aucun push.
+    set "GS_RESULT=22"
+    goto finish
 )
-
+goto do_push
+:push_changes
+echo [GitSink] Aucun changement a committer.
+:do_push
 echo [GitSink] git push
-git push
+git -c push.default=simple -c push.followTags=false push
 if errorlevel 1 (
-    >&2 echo ERROR [GitSink]: git push failed.
-    set "GITSINK_RC=23"
-    goto :finish
+    >&2 echo ERROR [GitSink]: git push a echoue.
+    set "GS_RESULT=23"
+    goto finish
 )
-
-echo [GitSink] SUCCESS: push completed.
-
+echo [GitSink] SUCCESS: push termine.
 :finish
-if defined GITSINK_MESSAGE_FILE if exist "%GITSINK_MESSAGE_FILE%" del /q "%GITSINK_MESSAGE_FILE%" >nul 2>&1
-if "%GITSINK_PUSHD%"=="1" popd
-if "%GITSINK_MANUAL%"=="1" (
-    echo.
-    echo [GitSink] Finished. Exit code: %GITSINK_RC%
-    powershell -NoProfile -Command "$null = Read-Host 'Appuyez sur Entree pour fermer'"
-)
-exit /b %GITSINK_RC%
-
-:read_message
-powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $m = Read-Host 'Message de mise a jour (vide = Automated-update)'; if ([string]::IsNullOrWhiteSpace($m)) { $m = 'Automated-update' }; [System.IO.File]::WriteAllText($env:GITSINK_MESSAGE_FILE, $m, (New-Object System.Text.UTF8Encoding($false))); Write-Host ('[GitSink] Commit message: ' + $m)"
-if errorlevel 1 exit /b 1
-if not exist "%GITSINK_MESSAGE_FILE%" exit /b 1
-exit /b 0
+if defined GS_PUSHED popd
+if "%GS_MANUAL%"=="0" goto return_code
+echo.
+echo [GitSink] Code de retour : %GS_RESULT%
+echo Appuyez sur une touche pour fermer cette fenetre.
+pause >nul
+:return_code
+endlocal & exit /b %GS_RESULT%
